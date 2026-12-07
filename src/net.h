@@ -11,8 +11,11 @@ int net_init(void);
 void net_close(void);
 
 void net_wake_all(void);
+
 int net_shutdown_fd(void);
+
 void net_notify(int fd);
+
 int64_t net_now_ms(void);
 
 int net_wait(int fd, short events, int timeout_ms);

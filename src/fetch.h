@@ -13,7 +13,9 @@ struct fetch_task {
 };
 
 void fetch_task_free(struct fetch_task *t);
+
 void fetch_run(void *arg);
+
 void fetch_drop(void *arg);
 
 #endif

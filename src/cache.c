@@ -25,6 +25,7 @@ struct chunk {
 };
 
 enum estate { E_LOADING, E_READY, E_FAILED };
+
 enum entry_mode { MODE_CACHE, MODE_STREAM };
 
 struct buffer_bytes {
@@ -257,7 +258,7 @@ static void *mgr_main(void *arg) {
         c->need_gc = false;
         uint64_t gen = ++c->gc_started;
         struct retired_entries batch = c->retired;
-        c->retired = (struct retired_entries) {0};
+        c->retired = (struct retired_entries){0};
         pthread_mutex_unlock(&c->mtx);
 
         destroy_retired(batch.head);

@@ -9,6 +9,7 @@ struct session_pool *session_pool_create(int threads, size_t backlog, struct cac
                                          struct tpool *fetch_pool);
 
 int session_pool_submit(struct session_pool *pool, int fd);
+
 void session_pool_destroy(struct session_pool *pool);
 
 #endif

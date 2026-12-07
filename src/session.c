@@ -20,6 +20,7 @@
 #define CLIENT_TMO_MS 30000
 
 enum state { READ_HEADERS, READ_BODY, WAIT_HEADERS, SEND_HEADERS, SEND_BODY, SEND_CONTINUE, SEND_ERROR };
+
 enum step { DONE, WAIT, PROGRESS };
 
 struct session {
@@ -113,7 +114,8 @@ static enum step submit_fetch(struct worker *worker, struct session *s, bool sha
     } else {
         fetch_task_free(t);
     }
-    log_ctx(LL_LOG, s->fd, s->key, "%s", shared ? (created ? "GET cache=MISS" : "GET cache=HIT/JOIN")
+    log_ctx(LL_LOG, s->fd, s->key, "%s", shared
+                                             ? (created ? "GET cache=MISS" : "GET cache=HIT/JOIN")
                                              : "Forwarding request without caching");
     s->state = WAIT_HEADERS;
     s->deadline = -1;
@@ -138,8 +140,9 @@ static enum step parse_headers(struct worker *worker, struct session *s, size_t 
         return error_reply(s, 501, "Method is not supported");
     status = http_parse_target(&m, &url);
     if (status)
-        return error_reply(s, status, status == 501 ? "Only plain http:// URLs are supported"
-                                                   : "Malformed request target or Host header");
+        return error_reply(s, status, status == 501
+                                          ? "Only plain http:// URLs are supported"
+                                          : "Malformed request target or Host header");
     if (asprintf(&s->key, "http://%s%s", url.hosthdr, url.path) < 0) {
         s->key = NULL;
         return error_reply(s, 500, "Out of memory");
@@ -329,7 +332,7 @@ static int poll_timeout(int64_t deadline, int64_t now) {
         return -1;
     if (deadline <= now)
         return 0;
-    return deadline - now > INT_MAX ? INT_MAX : (int)(deadline - now);
+    return deadline - now > INT_MAX ? INT_MAX : (int) (deadline - now);
 }
 
 static void *worker_main(void *arg) {
@@ -361,15 +364,15 @@ static void *worker_main(void *arg) {
             }
         }
 
-        fds[0] = (struct pollfd){ net_shutdown_fd(), POLLIN, 0 };
-        fds[1] = (struct pollfd){ worker->wake_fd, POLLIN, 0 };
+        fds[0] = (struct pollfd){net_shutdown_fd(), POLLIN, 0};
+        fds[1] = (struct pollfd){worker->wake_fd, POLLIN, 0};
         size_t i = 2;
         int64_t deadline = -1;
         for (struct session *s = active; s; s = s->next) {
             short events = s->out_len ? POLLOUT : 0;
             if (s->state == READ_HEADERS || s->state == READ_BODY)
                 events = POLLIN;
-            fds[i++] = (struct pollfd){ s->fd, events, 0 };
+            fds[i++] = (struct pollfd){s->fd, events, 0};
             if (s->deadline >= 0 && (deadline < 0 || s->deadline < deadline))
                 deadline = s->deadline;
         }
