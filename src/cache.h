@@ -16,7 +16,7 @@ struct reader {
     int wake_fd;
 };
 
-enum { RD_WAIT = 2, RD_DATA = 1, RD_EOF = 0, RD_FAILED = -1, RD_ABORT = -2 };
+enum { RD_WAIT = 2, RD_DATA = 1, RD_EOF = 0, RD_FAILED = -1, RD_ABORT = -2, RD_TIMEOUT = -3 };
 
 struct cache *cache_create(size_t init, size_t max, int ttl_sec);
 void cache_shutdown(struct cache *c);

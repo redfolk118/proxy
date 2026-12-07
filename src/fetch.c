@@ -54,6 +54,10 @@ static int write_body(struct fetch_task *t, const unsigned char *buf, size_t n, 
         *msg = "Request cancelled";
         return 503;
     }
+    if (rc == RD_TIMEOUT) {
+        *msg = "Timed out waiting for space in the response buffer";
+        return 504;
+    }
     if (rc != 0) {
         *msg = "Cannot buffer the upstream response";
         return 500;

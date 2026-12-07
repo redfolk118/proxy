@@ -4,17 +4,19 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdio.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "log.h"
 #include "net.h"
+#include "upstream.h"
 
 #define NBUCKETS 4096
 #define CHUNK_MAX 16384
+#define STREAM_CHUNK_MAX (64 * 1024)
+#define STREAM_ENTRY_LIMIT (256 * 1024)
+#define STREAM_GLOBAL_LIMIT (4 * 1024 * 1024)
 
 struct chunk {
     struct chunk *next;
@@ -23,6 +25,11 @@ struct chunk {
 };
 
 enum estate { E_LOADING, E_READY, E_FAILED };
+enum entry_mode { MODE_CACHE, MODE_STREAM };
+
+struct buffer_bytes {
+    size_t cached, stream;
+};
 
 struct entry {
     char *key;
@@ -33,32 +40,33 @@ struct entry {
     int refs;
     int64_t expires;
     pthread_mutex_t mtx;
+    pthread_cond_t space_cv;
     enum estate state;
-    bool keep, cancel;
-    FILE *spool;
+    enum entry_mode mode;
+    bool cancel;
     char *head;
     size_t head_len;
     int err_status;
     const char *err_msg;
     struct chunk *first, *last;
-    size_t accounted, limit;
-    uint64_t total;
+    size_t accounted, cached_blocks, stream_bytes, limit;
+    uint64_t base, cached_end, total;
     struct reader *readers;
     size_t nreaders;
 };
 
 struct retired_entries {
     struct entry *head;
-    size_t bytes;
+    struct buffer_bytes bytes;
 };
 
 struct cache {
     pthread_mutex_t mtx;
-    pthread_cond_t gc_cv, done_cv;
+    pthread_cond_t gc_cv, done_cv, stream_cv;
     struct entry **buckets;
     struct entry *lru_head, *lru_tail, *all;
     struct retired_entries retired;
-    size_t used, capacity;
+    size_t used, capacity, stream_used;
     bool need_gc;
     size_t gc_request;
     uint64_t gc_started, gc_done;
@@ -146,16 +154,16 @@ static void retire_locked(struct cache *c, struct entry *e) {
         e->all_next->all_prev = e->all_prev;
     e->gc_next = c->retired.head;
     c->retired.head = e;
-    c->retired.bytes += e->accounted;
+    c->retired.bytes.cached += e->accounted;
+    c->retired.bytes.stream += e->stream_bytes;
     pthread_cond_signal(&c->gc_cv);
 }
 
 static void destroy_entry(struct entry *e) {
     free_chunks(e->first);
-    if (e->spool)
-        fclose(e->spool);
     free(e->head);
     free(e->key);
+    pthread_cond_destroy(&e->space_cv);
     pthread_mutex_destroy(&e->mtx);
     free(e);
 }
@@ -173,7 +181,7 @@ static void unref_locked(struct cache *c, struct entry *e) {
         retire_locked(c, e);
 }
 
-static struct entry *entry_new(const char *key, bool shared, int *mutex_error) {
+static struct entry *entry_new(const char *key, bool shared, int *sync_error) {
     struct entry *e = calloc(1, sizeof *e);
     if (!e)
         return NULL;
@@ -182,15 +190,19 @@ static struct entry *entry_new(const char *key, bool shared, int *mutex_error) {
         free(e);
         return NULL;
     }
-    *mutex_error = pthread_mutex_init(&e->mtx, NULL);
-    if (*mutex_error) {
-        free(e->key);
-        free(e);
-        return NULL;
+    *sync_error = pthread_mutex_init(&e->mtx, NULL);
+    if (!*sync_error) {
+        *sync_error = pthread_cond_init(&e->space_cv, NULL);
+        if (!*sync_error) {
+            e->hash = hash_key(key);
+            e->shared = shared;
+            return e;
+        }
+        pthread_mutex_destroy(&e->mtx);
     }
-    e->hash = hash_key(key);
-    e->shared = shared;
-    return e;
+    free(e->key);
+    free(e);
+    return NULL;
 }
 
 static size_t gc_pass_locked(struct cache *c) {
@@ -206,7 +218,7 @@ static size_t gc_pass_locked(struct cache *c) {
         }
         e = prev;
     }
-    size_t remaining = c->used - c->retired.bytes;
+    size_t remaining = c->used - c->retired.bytes.cached;
     while (c->capacity < c->max && c->gc_request > c->capacity - remaining)
         c->capacity = c->capacity > c->max / 2 ? c->max : c->capacity * 2;
     for (struct entry *e = c->lru_tail;
@@ -223,6 +235,13 @@ static size_t gc_pass_locked(struct cache *c) {
     }
     c->gc_request = 0;
     return evicted;
+}
+
+static void release_buffers_locked(struct cache *c, struct buffer_bytes bytes) {
+    c->used -= bytes.cached;
+    c->stream_used -= bytes.stream;
+    if (bytes.stream)
+        pthread_cond_broadcast(&c->stream_cv);
 }
 
 static void *mgr_main(void *arg) {
@@ -244,7 +263,7 @@ static void *mgr_main(void *arg) {
         destroy_retired(batch.head);
 
         pthread_mutex_lock(&c->mtx);
-        c->used -= batch.bytes;
+        release_buffers_locked(c, batch.bytes);
         c->gc_done = gen;
         size_t used = c->used, capacity = c->capacity;
         pthread_cond_broadcast(&c->done_cv);
@@ -297,6 +316,11 @@ struct cache *cache_create(size_t init, size_t max, int ttl_sec) {
         pthread_cond_destroy(&c->gc_cv);
         goto mutex_only;
     }
+    if (pthread_cond_init(&c->stream_cv, NULL) != 0) {
+        pthread_cond_destroy(&c->done_cv);
+        pthread_cond_destroy(&c->gc_cv);
+        goto mutex_only;
+    }
     c->max = max;
     c->capacity = init > max ? max : init;
     c->ttl_ms = (int64_t) ttl_sec * 1000;
@@ -322,6 +346,13 @@ void cache_shutdown(struct cache *c) {
     atomic_store(&c->closing, true);
     pthread_cond_broadcast(&c->gc_cv);
     pthread_cond_broadcast(&c->done_cv);
+    pthread_cond_broadcast(&c->stream_cv);
+    for (struct entry *e = c->all; e; e = e->all_next) {
+        pthread_mutex_lock(&e->mtx);
+        e->cancel = true;
+        pthread_cond_broadcast(&e->space_cv);
+        pthread_mutex_unlock(&e->mtx);
+    }
     pthread_mutex_unlock(&c->mtx);
 }
 
@@ -339,6 +370,7 @@ void cache_destroy(struct cache *c) {
     }
     pthread_cond_destroy(&c->gc_cv);
     pthread_cond_destroy(&c->done_cv);
+    pthread_cond_destroy(&c->stream_cv);
     pthread_mutex_destroy(&c->mtx);
     free(c->buckets);
     free(c);
@@ -351,10 +383,55 @@ static void notify_readers(struct entry *e) {
         net_notify(r->wake_fd);
 }
 
+static struct buffer_bytes reclaim_stream_locked(struct entry *e) {
+    struct buffer_bytes freed = {0};
+    uint64_t consumed = e->total;
+
+    for (struct reader *r = e->readers; r; r = r->next)
+        if (r->pos < consumed)
+            consumed = r->pos;
+
+    uint64_t previous_base = e->base;
+    while (e->first && e->first->len <= consumed - e->base) {
+        struct chunk *ch = e->first;
+        if (e->base < e->cached_end) {
+            freed.cached += ch->cap;
+            e->cached_blocks--;
+        } else {
+            freed.stream += sizeof *ch + ch->cap;
+        }
+        e->base += ch->len;
+        e->first = ch->next;
+        free(ch);
+    }
+    if (e->base != previous_base) {
+        for (struct reader *r = e->readers; r; r = r->next) {
+            if (r->pos == e->base) {
+                r->cur = NULL;
+                r->off = 0;
+            }
+        }
+        if (!e->first)
+            e->last = NULL;
+        e->accounted -= freed.cached;
+        e->stream_bytes -= freed.stream;
+        pthread_cond_signal(&e->space_cv);
+    }
+    return freed;
+}
+
+static void release_buffers(struct cache *c, struct buffer_bytes bytes) {
+    if (bytes.cached || bytes.stream) {
+        pthread_mutex_lock(&c->mtx);
+        release_buffers_locked(c, bytes);
+        pthread_mutex_unlock(&c->mtx);
+    }
+}
+
 struct entry *cache_acquire(struct cache *c, const char *key, bool shared, int wake_fd,
                             struct reader *rd, bool *created) {
     struct entry *e;
-    int mutex_error = 0;
+    int sync_error = 0;
 
     *created = false;
     pthread_mutex_lock(&c->mtx);
@@ -365,14 +442,24 @@ struct entry *cache_acquire(struct cache *c, const char *key, bool shared, int w
             retire_locked(c, e);
         e = NULL;
     }
+    if (e) {
+        pthread_mutex_lock(&e->mtx);
+        if (e->mode == MODE_STREAM && (e->base || e->cancel)) {
+            unmap_locked(c, e);
+            pthread_mutex_unlock(&e->mtx);
+            if (e->refs == 0)
+                retire_locked(c, e);
+            e = NULL;
+        }
+    }
     if (!e) {
-        e = entry_new(key, shared, &mutex_error);
+        e = entry_new(key, shared, &sync_error);
         if (!e) {
             pthread_mutex_unlock(&c->mtx);
-            if (mutex_error) {
+            if (sync_error) {
                 char eb[64];
-                log_msg(LL_ERROR, "cache entry: pthread_mutex_init failed: %s",
-                        log_errstr(mutex_error, eb, sizeof eb));
+                log_msg(LL_ERROR, "cache entry: synchronization initialization failed: %s",
+                        log_errstr(sync_error, eb, sizeof eb));
             }
             return NULL;
         }
@@ -387,15 +474,13 @@ struct entry *cache_acquire(struct cache *c, const char *key, bool shared, int w
             c->buckets[e->hash % NBUCKETS] = e;
         }
         *created = true;
+        pthread_mutex_lock(&e->mtx);
     }
     e->refs++;
     if (e->in_lru) {
         lru_unlink(c, e);
         lru_push_front(c, e);
     }
-    pthread_mutex_unlock(&c->mtx);
-
-    pthread_mutex_lock(&e->mtx);
     memset(rd, 0, sizeof *rd);
     rd->wake_fd = wake_fd;
     rd->next = e->readers;
@@ -404,10 +489,14 @@ struct entry *cache_acquire(struct cache *c, const char *key, bool shared, int w
     e->readers = rd;
     e->nreaders++;
     pthread_mutex_unlock(&e->mtx);
+    pthread_mutex_unlock(&c->mtx);
     return e;
 }
 
 void cache_release(struct cache *c, struct entry *e, struct reader *rd) {
+    struct buffer_bytes freed = {0};
+    bool cancelled = false;
+
     pthread_mutex_lock(&e->mtx);
     if (rd->prev)
         rd->prev->next = rd->next;
@@ -416,10 +505,21 @@ void cache_release(struct cache *c, struct entry *e, struct reader *rd) {
     if (rd->next)
         rd->next->prev = rd->prev;
     e->nreaders--;
-    if (!e->nreaders && e->state == E_LOADING && !e->shared)
+    if (!e->nreaders && e->state == E_LOADING && (!e->shared || e->mode == MODE_STREAM)) {
         e->cancel = true;
+        cancelled = true;
+        pthread_cond_signal(&e->space_cv);
+    }
+    if (e->mode == MODE_STREAM)
+        freed = reclaim_stream_locked(e);
     pthread_mutex_unlock(&e->mtx);
-    entry_unref(c, e);
+
+    pthread_mutex_lock(&c->mtx);
+    release_buffers_locked(c, freed);
+    if (cancelled && !freed.stream)
+        pthread_cond_broadcast(&c->stream_cv);
+    unref_locked(c, e);
+    pthread_mutex_unlock(&c->mtx);
 }
 
 void entry_unref(struct cache *c, struct entry *e) {
@@ -450,18 +550,13 @@ int entry_head(struct cache *c, struct entry *e, const char **head, size_t *len,
 
 int entry_read(struct cache *c, struct entry *e, struct reader *rd, void *buf, size_t cap, size_t *n) {
     int rc = RD_WAIT;
-    int fd = -1;
-    size_t want = 0;
+    struct buffer_bytes freed = {0};
 
     pthread_mutex_lock(&e->mtx);
     if (atomic_load(&c->closing)) {
         rc = RD_ABORT;
     } else if (e->state == E_FAILED) {
         rc = RD_FAILED;
-    } else if (rd->pos < e->total && e->spool) {
-        uint64_t remaining = e->total - rd->pos;
-        want = remaining < cap ? (size_t) remaining : cap;
-        fd = fileno(e->spool);
     } else if (rd->pos < e->total) {
         struct chunk *ch = rd->cur ? rd->cur : e->first;
 
@@ -476,23 +571,14 @@ int entry_read(struct cache *c, struct entry *e, struct reader *rd, void *buf, s
         memcpy(buf, ch->data + rd->off, *n);
         rd->off += *n;
         rd->pos += *n;
+        if (e->mode == MODE_STREAM)
+            freed = reclaim_stream_locked(e);
         rc = RD_DATA;
     } else if (e->state == E_READY) {
         rc = RD_EOF;
     }
     pthread_mutex_unlock(&e->mtx);
-
-    if (fd >= 0) {
-        ssize_t got;
-        do {
-            got = pread(fd, buf, want, (off_t) rd->pos);
-        } while (got < 0 && errno == EINTR);
-        if (got <= 0)
-            return RD_FAILED;
-        rd->pos += (size_t) got;
-        *n = (size_t) got;
-        rc = RD_DATA;
-    }
+    release_buffers(c, freed);
     return rc;
 }
 
@@ -506,7 +592,10 @@ bool entry_cancelled(struct cache *c, struct entry *e) {
 void entry_set_head(struct cache *c, struct entry *e, int status, char *head, size_t len,
                     bool has_cl, uint64_t cl) {
     pthread_mutex_lock(&e->mtx);
-    e->keep = e->shared && status == 200 && (!has_cl || cl <= c->max);
+    if (!e->shared || status != 200 || (has_cl && cl > c->max)) {
+        e->mode = MODE_STREAM;
+        e->cancel = !e->nreaders || e->cancel;
+    }
     e->limit = has_cl && cl < c->max ? (size_t) cl : c->max;
     e->head = head;
     e->head_len = len;
@@ -514,40 +603,109 @@ void entry_set_head(struct cache *c, struct entry *e, int status, char *head, si
     pthread_mutex_unlock(&e->mtx);
 }
 
-static int spool_write(int fd, const unsigned char *data, size_t len, uint64_t off) {
+static struct timespec stream_deadline(void) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += UP_TIMEOUT_MS / 1000;
+    deadline.tv_nsec += (UP_TIMEOUT_MS % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    return deadline;
+}
+
+static size_t stream_room_locked(const struct entry *e) {
+    if (e->accounted >= STREAM_ENTRY_LIMIT)
+        return 0;
+    size_t occupied = e->accounted + e->cached_blocks * sizeof(struct chunk) + e->stream_bytes;
+    size_t overhead = sizeof(struct chunk);
+    return occupied < STREAM_ENTRY_LIMIT - overhead ? STREAM_ENTRY_LIMIT - occupied - overhead : 0;
+}
+
+static int reserve_stream(struct cache *c, struct entry *e, size_t *want,
+                          const struct timespec *deadline) {
+    int error = 0;
+
+    pthread_mutex_lock(&c->mtx);
+    for (;;) {
+        if (entry_cancelled(c, e)) {
+            pthread_mutex_unlock(&c->mtx);
+            return RD_ABORT;
+        }
+        size_t available = STREAM_GLOBAL_LIMIT - c->stream_used;
+        if (available > sizeof(struct chunk)) {
+            size_t room = available - sizeof(struct chunk);
+            if (*want > room)
+                *want = room;
+            c->stream_used += sizeof(struct chunk) + *want;
+            pthread_mutex_unlock(&c->mtx);
+            return 0;
+        }
+        if (error) {
+            pthread_mutex_unlock(&c->mtx);
+            return error == ETIMEDOUT ? RD_TIMEOUT : RD_FAILED;
+        }
+        error = pthread_cond_timedwait(&c->stream_cv, &c->mtx, deadline);
+    }
+}
+
+static int write_stream(struct cache *c, struct entry *e, const unsigned char *data, size_t len) {
     while (len) {
-        ssize_t n = pwrite(fd, data, len, (off_t) off);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            return -1;
-        data += n;
-        len -= (size_t) n;
-        off += (size_t) n;
+        struct timespec deadline = stream_deadline();
+        int error = 0;
+
+        pthread_mutex_lock(&e->mtx);
+        size_t want = stream_room_locked(e);
+        while (!want && !e->cancel && !atomic_load(&c->closing) && !error) {
+            error = pthread_cond_timedwait(&e->space_cv, &e->mtx, &deadline);
+            want = stream_room_locked(e);
+        }
+        bool cancelled = e->cancel || atomic_load(&c->closing);
+        pthread_mutex_unlock(&e->mtx);
+        if (cancelled)
+            return RD_ABORT;
+        if (!want)
+            return error == ETIMEDOUT ? RD_TIMEOUT : RD_FAILED;
+        if (want > STREAM_CHUNK_MAX)
+            want = STREAM_CHUNK_MAX;
+        if (want > len)
+            want = len;
+        int rc = reserve_stream(c, e, &want, &deadline);
+        if (rc != 0)
+            return rc;
+
+        size_t bytes = sizeof(struct chunk) + want;
+        struct chunk *ch = malloc(bytes);
+        if (!ch) {
+            release_buffers(c, (struct buffer_bytes){.stream = bytes});
+            return RD_FAILED;
+        }
+        ch->next = NULL;
+        ch->len = ch->cap = want;
+        memcpy(ch->data, data, want);
+
+        pthread_mutex_lock(&e->mtx);
+        cancelled = e->cancel || atomic_load(&c->closing);
+        if (cancelled || want > UINT64_MAX - e->total) {
+            pthread_mutex_unlock(&e->mtx);
+            free(ch);
+            release_buffers(c, (struct buffer_bytes){.stream = bytes});
+            return cancelled ? RD_ABORT : RD_FAILED;
+        }
+        if (e->last)
+            e->last->next = ch;
+        else
+            e->first = ch;
+        e->last = ch;
+        e->stream_bytes += bytes;
+        e->total += want;
+        notify_readers(e);
+        pthread_mutex_unlock(&e->mtx);
+        data += want;
+        len -= want;
     }
     return 0;
-}
-
-static FILE *make_spool(const struct chunk *first) {
-    FILE *file = tmpfile();
-    uint64_t off = 0;
-
-    if (!file)
-        return NULL;
-    for (const struct chunk *ch = first; ch; ch = ch->next) {
-        if (spool_write(fileno(file), ch->data, ch->len, off) < 0) {
-            fclose(file);
-            return NULL;
-        }
-        off += ch->len;
-    }
-    return file;
-}
-
-static void release_memory(struct cache *c, size_t bytes) {
-    pthread_mutex_lock(&c->mtx);
-    c->used -= bytes;
-    pthread_mutex_unlock(&c->mtx);
 }
 
 static int alloc_chunk(struct cache *c, size_t want, size_t len, struct chunk **out) {
@@ -562,7 +720,7 @@ static int alloc_chunk(struct cache *c, size_t want, size_t len, struct chunk **
         return 0;
     struct chunk *ch = malloc(sizeof *ch + want);
     if (!ch) {
-        release_memory(c, want);
+        release_buffers(c, (struct buffer_bytes){.cached = want});
         return RD_FAILED;
     }
     ch->next = NULL;
@@ -579,15 +737,13 @@ int entry_write(struct cache *c, struct entry *e, const unsigned char *data, siz
         return RD_ABORT;
     }
     uint64_t initial_total = e->total;
-    while (len && e->keep) {
+    while (len && e->mode == MODE_CACHE) {
         struct chunk *ch = e->last;
         size_t space = ch ? ch->cap - ch->len : 0;
         if (!space) {
             size_t want = e->limit - e->accounted;
-            if (!want) {
-                e->keep = false;
+            if (!want)
                 break;
-            }
             if (want > CHUNK_MAX)
                 want = CHUNK_MAX;
 
@@ -603,20 +759,19 @@ int entry_write(struct cache *c, struct entry *e, const unsigned char *data, siz
                 if (ch) {
                     size_t bytes = ch->cap;
                     free(ch);
-                    release_memory(c, bytes);
+                    release_buffers(c, (struct buffer_bytes){.cached = bytes});
                 }
                 return RD_ABORT;
             }
-            if (!ch) {
-                e->keep = false;
+            if (!ch)
                 break;
-            }
             if (e->last)
                 e->last->next = ch;
             else
                 e->first = ch;
             e->last = ch;
             e->accounted += ch->cap;
+            e->cached_blocks++;
             space = ch->cap;
         }
         size_t n = space < len ? space : len;
@@ -631,54 +786,30 @@ int entry_write(struct cache *c, struct entry *e, const unsigned char *data, siz
         pthread_mutex_unlock(&e->mtx);
         return 0;
     }
-    FILE *file = e->spool;
-    uint64_t off = e->total;
-    bool new_file = !file;
-    struct chunk *chunks = new_file ? e->first : NULL;
-    if (new_file && off)
+    struct buffer_bytes freed = {0};
+    if (e->mode == MODE_CACHE) {
+        e->mode = MODE_STREAM;
+        e->cached_end = e->total;
+        e->cancel = !e->nreaders;
+        freed = reclaim_stream_locked(e);
         notify_readers(e);
+    }
     pthread_mutex_unlock(&e->mtx);
-    if (off > INT64_MAX || len > (uint64_t) INT64_MAX - off)
-        return RD_FAILED;
-    if (new_file)
-        file = make_spool(chunks);
-    if (!file || spool_write(fileno(file), data, len, off) < 0) {
-        if (file && new_file)
-            fclose(file);
-        return RD_FAILED;
-    }
-
-    size_t bytes = 0;
-    pthread_mutex_lock(&e->mtx);
-    if (new_file) {
-        e->spool = file;
-        for (struct reader *r = e->readers; r; r = r->next)
-            r->cur = NULL;
-        e->first = e->last = NULL;
-        bytes = e->accounted;
-        e->accounted = 0;
-    }
-    e->total += len;
-    notify_readers(e);
-    pthread_mutex_unlock(&e->mtx);
-    if (chunks) {
-        free_chunks(chunks);
-        release_memory(c, bytes);
-    }
-    return 0;
+    release_buffers(c, freed);
+    return write_stream(c, e, data, len);
 }
 
 void entry_complete(struct cache *c, struct entry *e) {
     pthread_mutex_lock(&c->mtx);
     pthread_mutex_lock(&e->mtx);
     e->state = E_READY;
-    if (e->keep) {
+    if (e->mode == MODE_CACHE) {
         e->expires = now_ms() + c->ttl_ms;
         lru_push_front(c, e);
     } else {
         unmap_locked(c, e);
     }
-    if (e->keep && c->used > c->capacity - c->capacity / 10) {
+    if (e->mode == MODE_CACHE && c->used > c->capacity - c->capacity / 10) {
         c->need_gc = true;
         pthread_cond_signal(&c->gc_cv);
     }
