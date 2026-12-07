@@ -20,12 +20,12 @@ int64_t net_now_ms(void);
 
 int net_wait(int fd, short events, int timeout_ms);
 
-int net_recv(int fd, void *buf, size_t n, int timeout_ms, size_t *got);
+int net_recv(int fd, void *buffer, size_t capacity, int timeout_ms, size_t *bytes_received);
 
-int net_send_all(int fd, const void *buf, size_t n, int timeout_ms);
+int net_send_all(int fd, const void *buffer, size_t remaining_length, int timeout_ms);
 
-int net_connect(const char *host, const char *port, int timeout_ms, int *fd_out);
+int net_connect(const char *host, const char *port, int timeout_ms, int *socket_out);
 
-int net_listen(int port, int *fd_out);
+int net_listen(int port, int *socket_out);
 
 #endif

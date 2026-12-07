@@ -10,7 +10,7 @@
 
 enum { OPT_CINIT = 256, OPT_CMAX, OPT_CTTL };
 
-static const struct option g_opts[] = {
+static const struct option options[] = {
     {"port", required_argument, 0, 'p'},
     {"max-client-threads", required_argument, 0, 't'},
     {"max-server-threads", required_argument, 0, 's'},
@@ -23,8 +23,8 @@ static const struct option g_opts[] = {
     {0, 0, 0, 0}
 };
 
-static void usage(FILE *f, const char *prog) {
-    fprintf(f,
+static void usage(FILE *output, const char *program_name) {
+    fprintf(output,
             "Usage: %s [options]\n\n"
             "  -p, --port N               listening port (default 8080)\n"
             "  -t, --max-client-threads N client thread pool size (default 4)\n"
@@ -37,91 +37,91 @@ static void usage(FILE *f, const char *prog) {
             "      --cache-max-size S     maximum cache size (default 10M)\n"
             "      --cache-ttl SEC        cache entry lifetime in seconds (default 5)\n"
             "  -h, --help                 this message\n",
-            prog);
+            program_name);
 }
 
-static int parse_size(const char *s, size_t *out) {
+static int parse_size(const char *text, size_t *out) {
     char *end;
-    unsigned long long v, mul = 1;
+    unsigned long long value, multiplier = 1;
 
-    if (!*s || *s == '-')
+    if (!*text || *text == '-')
         return -1;
     errno = 0;
-    v = strtoull(s, &end, 10);
-    if (errno || end == s)
+    value = strtoull(text, &end, 10);
+    if (errno || end == text)
         return -1;
     if (*end) {
         switch (*end) {
             case 'k':
-            case 'K': mul = 1ULL << 10;
+            case 'K': multiplier = 1ULL << 10;
                 break;
             case 'm':
-            case 'M': mul = 1ULL << 20;
+            case 'M': multiplier = 1ULL << 20;
                 break;
             case 'g':
-            case 'G': mul = 1ULL << 30;
+            case 'G': multiplier = 1ULL << 30;
                 break;
             default: return -1;
         }
         if (end[1])
             return -1;
     }
-    if (v > SIZE_MAX / mul)
+    if (value > SIZE_MAX / multiplier)
         return -1;
-    *out = (size_t) (v * mul);
+    *out = (size_t) (value * multiplier);
     return 0;
 }
 
-static int parse_int(const char *s, long min, long max, int *out) {
+static int parse_int(const char *text, long min, long max, int *out) {
     char *end;
-    long v;
+    long value;
 
     errno = 0;
-    v = strtol(s, &end, 10);
-    if (errno || end == s || *end || v < min || v > max)
+    value = strtol(text, &end, 10);
+    if (errno || end == text || *end || value < min || value > max)
         return -1;
-    *out = (int) v;
+    *out = (int) value;
     return 0;
 }
 
-int config_parse(int argc, char **argv, struct config *c) {
-    int opt, server_set = 0;
+int config_parse(int argc, char **argv, struct config *settings) {
+    int option, server_threads_set = 0;
 
-    c->port = 8080;
-    c->client_threads = 4;
-    c->server_threads = 0;
-    c->backlog = 128;
-    c->cache_init = 1UL << 20;
-    c->cache_max = 10UL << 20;
-    c->cache_ttl = 5;
-    c->level = LL_LOG;
+    settings->port = 8080;
+    settings->client_threads = 4;
+    settings->server_threads = 0;
+    settings->backlog = 128;
+    settings->cache_init = 1UL << 20;
+    settings->cache_max = 10UL << 20;
+    settings->cache_ttl = 5;
+    settings->level = LL_LOG;
 
-    while ((opt = getopt_long(argc, argv, "p:t:s:b:l:h", g_opts, NULL)) != -1) {
-        int bad = 0;
-        switch (opt) {
-            case 'p': bad = parse_int(optarg, 1, 65535, &c->port);
+    while ((option = getopt_long(argc, argv, "p:t:s:b:l:h", options, NULL)) != -1) {
+        int parse_result = 0;
+        switch (option) {
+            case 'p': parse_result = parse_int(optarg, 1, 65535, &settings->port);
                 break;
-            case 't': bad = parse_int(optarg, 1, 4096, &c->client_threads);
+            case 't': parse_result = parse_int(optarg, 1, 4096, &settings->client_threads);
                 break;
-            case 's': bad = parse_int(optarg, 1, 4096, &c->server_threads);
-                server_set = 1;
+            case 's': parse_result = parse_int(optarg, 1, 4096, &settings->server_threads);
+                server_threads_set = 1;
                 break;
-            case 'b': bad = parse_int(optarg, 1, 1000000, &c->backlog);
+            case 'b': parse_result = parse_int(optarg, 1, 1000000, &settings->backlog);
                 break;
-            case 'l': bad = log_parse_level(optarg, &c->level);
+            case 'l': parse_result = log_parse_level(optarg, &settings->level);
                 break;
-            case OPT_CINIT: bad = parse_size(optarg, &c->cache_init);
+            case OPT_CINIT: parse_result = parse_size(optarg, &settings->cache_init);
                 break;
-            case OPT_CMAX: bad = parse_size(optarg, &c->cache_max);
+            case OPT_CMAX: parse_result = parse_size(optarg, &settings->cache_max);
                 break;
-            case OPT_CTTL: bad = parse_int(optarg, 0, INT_MAX / 1000, &c->cache_ttl);
+            case OPT_CTTL: parse_result = parse_int(optarg, 0, INT_MAX / 1000, &settings->cache_ttl);
                 break;
             case 'h': usage(stdout, argv[0]);
                 return 1;
             default: usage(stderr, argv[0]);
                 return -1;
         }
-        if (bad) {
+        if (parse_result) {
             fprintf(stderr, "invalid value for option: %s\n", optarg);
             return -1;
         }
@@ -131,13 +131,13 @@ int config_parse(int argc, char **argv, struct config *c) {
         usage(stderr, argv[0]);
         return -1;
     }
-    if (!server_set)
-        c->server_threads = c->client_threads;
-    if (c->cache_max == 0) {
+    if (!server_threads_set)
+        settings->server_threads = settings->client_threads;
+    if (settings->cache_max == 0) {
         fprintf(stderr, "cache-max-size must be > 0\n");
         return -1;
     }
-    if (c->cache_init == 0 || c->cache_init > c->cache_max)
-        c->cache_init = c->cache_max < (1UL << 20) ? c->cache_max : (c->cache_init ? c->cache_max : 1UL << 20);
+    if (settings->cache_init == 0 || settings->cache_init > settings->cache_max)
+        settings->cache_init = settings->cache_max < (1UL << 20) ? settings->cache_max : (settings->cache_init ? settings->cache_max : 1UL << 20);
     return 0;
 }

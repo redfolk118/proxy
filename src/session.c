@@ -25,17 +25,17 @@ enum step { DONE, WAIT, PROGRESS };
 
 struct session {
     struct session *next;
-    int fd;
+    int client_fd;
     enum state state;
     int64_t deadline;
-    char *buf, *key;
-    size_t input_len;
-    uint64_t body_left;
+    char *buffer, *key;
+    size_t input_length;
+    uint64_t body_remaining;
     struct fetch_task *task;
     struct entry *entry;
     struct reader reader;
-    const char *out;
-    size_t out_len;
+    const char *output;
+    size_t output_length;
     bool headers_started;
 };
 
@@ -57,257 +57,262 @@ struct session_pool {
     struct tpool *fetch_pool;
 };
 
-static void session_free(struct session_pool *pool, struct session *s) {
-    close(s->fd);
-    if (s->entry)
-        cache_release(pool->cache, s->entry, &s->reader);
-    fetch_task_free(s->task);
-    free(s->key);
-    free(s->buf);
-    free(s);
+static void session_free(struct session_pool *pool, struct session *session) {
+    close(session->client_fd);
+    if (session->entry)
+        cache_release(pool->cache, session->entry, &session->reader);
+    fetch_task_free(session->task);
+    free(session->key);
+    free(session->buffer);
+    free(session);
 }
 
-static enum step error_reply(struct session *s, int code, const char *msg) {
-    log_ctx(code >= 500 ? LL_ERROR : LL_WARN, s->fd, s->key, "%d %s", code, msg);
-    if (!s->buf)
-        s->buf = malloc(HTTP_MAX_HEAD);
-    if (!s->buf) {
-        http_send_error(s->fd, code, msg, 0);
+static enum step error_reply(struct session *session, int code, const char *message) {
+    log_ctx(code >= 500 ? LL_ERROR : LL_WARN, session->client_fd, session->key, "%d %s", code, message);
+    if (!session->buffer)
+        session->buffer = malloc(HTTP_MAX_HEAD);
+    if (!session->buffer) {
+        http_send_error(session->client_fd, code, message, 0);
         return DONE;
     }
-    s->out_len = http_format_error(s->buf, HTTP_MAX_HEAD, code, msg);
-    s->out = s->buf;
-    s->state = SEND_ERROR;
-    s->deadline = net_now_ms() + CLIENT_TMO_MS;
-    return s->out_len ? PROGRESS : DONE;
+    session->output_length = http_format_error(session->buffer, HTTP_MAX_HEAD, code, message);
+    session->output = session->buffer;
+    session->state = SEND_ERROR;
+    session->deadline = net_now_ms() + CLIENT_TMO_MS;
+    return session->output_length ? PROGRESS : DONE;
 }
 
-static bool needs_bypass(const struct http_msg *m) {
+static bool needs_bypass(const struct http_msg *request) {
     static const char *const names[] = {
         "range", "if-range", "if-match", "if-none-match", "if-modified-since",
         "if-unmodified-since", "authorization", "cookie"
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-        if (http_find(m, names[i]))
+        if (http_find(request, names[i]))
             return true;
     return false;
 }
 
-static enum step submit_fetch(struct worker *worker, struct session *s, bool shared) {
+static enum step submit_fetch(struct worker *worker, struct session *session, bool shared) {
     struct session_pool *pool = worker->pool;
-    struct fetch_task *t = s->task;
+    struct fetch_task *task = session->task;
     bool created;
 
-    if (t->body && fseek(t->body, 0, SEEK_SET) != 0)
-        return error_reply(s, 500, "Cannot rewind the buffered request body");
-    s->entry = cache_acquire(pool->cache, s->key, shared, worker->wake_fd, &s->reader, &created);
-    if (!s->entry)
-        return error_reply(s, 500, "Out of memory");
-    s->task = NULL;
+    if (task->body && fseek(task->body, 0, SEEK_SET) != 0)
+        return error_reply(session, 500, "Cannot rewind the buffered request body");
+    session->entry = cache_acquire(pool->cache, session->key, shared, worker->wake_fd, &session->reader, &created);
+    if (!session->entry)
+        return error_reply(session, 500, "Out of memory");
+    session->task = NULL;
     if (created) {
-        t->e = s->entry;
-        if (tpool_submit(pool->fetch_pool, t) != 0) {
-            entry_fail(pool->cache, t->e, 503, "Server task queue is full or shutting down");
-            entry_unref(pool->cache, t->e);
-            fetch_task_free(t);
+        task->entry = session->entry;
+        if (tpool_submit(pool->fetch_pool, task) != 0) {
+            entry_fail(pool->cache, task->entry, 503, "Server task queue is full or shutting down");
+            entry_unref(pool->cache, task->entry);
+            fetch_task_free(task);
         }
     } else {
-        fetch_task_free(t);
+        fetch_task_free(task);
     }
-    log_ctx(LL_LOG, s->fd, s->key, "%s", shared
+    log_ctx(LL_LOG, session->client_fd, session->key, "%s", shared
                                              ? (created ? "GET cache=MISS" : "GET cache=HIT/JOIN")
                                              : "Forwarding request without caching");
-    s->state = WAIT_HEADERS;
-    s->deadline = -1;
+    session->state = WAIT_HEADERS;
+    session->deadline = -1;
     return PROGRESS;
 }
 
-static enum step parse_headers(struct worker *worker, struct session *s, size_t end) {
-    struct http_msg m;
+static enum step parse_headers(struct worker *worker, struct session *session, size_t header_end) {
+    struct http_msg request;
     struct http_url url;
-    struct sbuf req;
-    struct fetch_task *t;
-    const struct http_header *expect;
-    bool has_cl, get, upload, shared;
-    uint64_t cl;
+    struct sbuf upstream_request;
+    struct fetch_task *task;
+    const struct http_header *expect_header;
+    bool has_content_length, is_get, is_upload, shared;
+    uint64_t content_length;
     int status;
 
-    if (http_parse_request(s->buf, end, &m) != 0)
-        return error_reply(s, 400, "Malformed HTTP request");
-    get = http_method_is(&m, "GET");
-    upload = http_method_is(&m, "POST") || http_method_is(&m, "PUT");
-    if (!get && !upload && !http_method_is(&m, "HEAD") && !http_method_is(&m, "DELETE"))
-        return error_reply(s, 501, "Method is not supported");
-    status = http_parse_target(&m, &url);
+    if (http_parse_request(session->buffer, header_end, &request) != 0)
+        return error_reply(session, 400, "Malformed HTTP request");
+    is_get = http_method_is(&request, "GET");
+    is_upload = http_method_is(&request, "POST") || http_method_is(&request, "PUT");
+    if (!is_get && !is_upload && !http_method_is(&request, "HEAD") && !http_method_is(&request, "DELETE"))
+        return error_reply(session, 501, "Method is not supported");
+    status = http_parse_target(&request, &url);
     if (status)
-        return error_reply(s, status, status == 501
+        return error_reply(session, status, status == 501
                                           ? "Only plain http:// URLs are supported"
                                           : "Malformed request target or Host header");
-    if (asprintf(&s->key, "http://%s%s", url.hosthdr, url.path) < 0) {
-        s->key = NULL;
-        return error_reply(s, 500, "Out of memory");
+    if (asprintf(&session->key, "http://%s%s", url.host_header, url.path) < 0) {
+        session->key = NULL;
+        return error_reply(session, 500, "Out of memory");
     }
-    if (http_parse_cl(&m, &has_cl, &cl) != 0 || (has_cl && http_find(&m, "transfer-encoding")))
-        return error_reply(s, 400, "Invalid request body framing");
-    if (http_find(&m, "transfer-encoding"))
-        return error_reply(s, 501, "Chunked request bodies are not supported");
-    if (!has_cl && upload)
-        return error_reply(s, 411, "Content-Length is required");
-    expect = http_find(&m, "expect");
-    if (expect && (m.minor == 0 || expect->vlen != 12 || strncasecmp(expect->value, "100-continue", 12) != 0))
-        return error_reply(s, 417, "Unsupported expectation");
+    if (http_parse_cl(&request, &has_content_length, &content_length) != 0 ||
+        (has_content_length && http_find(&request, "transfer-encoding")))
+        return error_reply(session, 400, "Invalid request body framing");
+    if (http_find(&request, "transfer-encoding"))
+        return error_reply(session, 501, "Chunked request bodies are not supported");
+    if (!has_content_length && is_upload)
+        return error_reply(session, 411, "Content-Length is required");
+    expect_header = http_find(&request, "expect");
+    if (expect_header && (request.minor == 0 || expect_header->value_length != 12 ||
+                          strncasecmp(expect_header->value, "100-continue", 12) != 0))
+        return error_reply(session, 417, "Unsupported expectation");
 
-    shared = get && !cl && !needs_bypass(&m);
-    t = calloc(1, sizeof *t);
-    if (!t)
-        return error_reply(s, 500, "Out of memory");
-    s->task = t;
-    t->cache = worker->pool->cache;
-    t->head_only = http_method_is(&m, "HEAD");
-    t->host = strdup(url.host);
-    t->port = strdup(url.port);
-    sbuf_init(&req);
-    status = shared ? http_build_get_req(&req, &m, &url) : http_build_fwd_req(&req, &m, &url);
-    t->req = req.data;
-    t->req_len = req.len;
-    if (status < 0 || !t->host || !t->port)
-        return error_reply(s, 500, "Cannot build the upstream request");
-    if (!cl)
-        return submit_fetch(worker, s, shared);
+    shared = is_get && !content_length && !needs_bypass(&request);
+    task = calloc(1, sizeof *task);
+    if (!task)
+        return error_reply(session, 500, "Out of memory");
+    session->task = task;
+    task->cache = worker->pool->cache;
+    task->head_only = http_method_is(&request, "HEAD");
+    task->host = strdup(url.host);
+    task->port = strdup(url.port);
+    sbuf_init(&upstream_request);
+    status = shared ? http_build_get_req(&upstream_request, &request, &url)
+                    : http_build_fwd_req(&upstream_request, &request, &url);
+    task->request = upstream_request.data;
+    task->request_length = upstream_request.length;
+    if (status < 0 || !task->host || !task->port)
+        return error_reply(session, 500, "Cannot build the upstream request");
+    if (!content_length)
+        return submit_fetch(worker, session, shared);
 
-    t->body = tmpfile();
-    if (!t->body)
-        return error_reply(s, 500, "Cannot buffer the request body");
-    size_t received = s->input_len - end;
-    if (received > cl)
-        received = (size_t) cl;
-    if (fwrite(s->buf + end, 1, received, t->body) != received)
-        return error_reply(s, 500, "Cannot buffer the request body");
-    s->body_left = cl - received;
-    if (!s->body_left)
-        return submit_fetch(worker, s, false);
-    if (expect) {
+    task->body = tmpfile();
+    if (!task->body)
+        return error_reply(session, 500, "Cannot buffer the request body");
+    size_t buffered_body_length = session->input_length - header_end;
+    if (buffered_body_length > content_length)
+        buffered_body_length = (size_t) content_length;
+    if (fwrite(session->buffer + header_end, 1, buffered_body_length, task->body) != buffered_body_length)
+        return error_reply(session, 500, "Cannot buffer the request body");
+    session->body_remaining = content_length - buffered_body_length;
+    if (!session->body_remaining)
+        return submit_fetch(worker, session, false);
+    if (expect_header) {
         static const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        s->out = reply;
-        s->out_len = sizeof reply - 1;
-        s->state = SEND_CONTINUE;
+        session->output = reply;
+        session->output_length = sizeof reply - 1;
+        session->state = SEND_CONTINUE;
     } else {
-        s->state = READ_BODY;
+        session->state = READ_BODY;
     }
     return PROGRESS;
 }
 
-static enum step read_request(struct worker *worker, struct session *s) {
-    bool headers = s->state == READ_HEADERS;
-    size_t want = headers ? HTTP_MAX_HEAD - s->input_len : HTTP_MAX_HEAD;
-    if (!headers && s->body_left < want)
-        want = (size_t) s->body_left;
-    if (!s->buf) {
-        s->buf = malloc(HTTP_MAX_HEAD);
-        if (!s->buf)
-            return error_reply(s, 500, "Out of memory");
+static enum step read_request(struct worker *worker, struct session *session) {
+    bool reading_headers = session->state == READ_HEADERS;
+    size_t read_limit = reading_headers ? HTTP_MAX_HEAD - session->input_length : HTTP_MAX_HEAD;
+    if (!reading_headers && session->body_remaining < read_limit)
+        read_limit = (size_t) session->body_remaining;
+    if (!session->buffer) {
+        session->buffer = malloc(HTTP_MAX_HEAD);
+        if (!session->buffer)
+            return error_reply(session, 500, "Out of memory");
     }
-    ssize_t n = recv(s->fd, s->buf + (headers ? s->input_len : 0), want, 0);
-    if (n < 0) {
+    ssize_t bytes_received = recv(session->client_fd, session->buffer + (reading_headers ? session->input_length : 0),
+                                  read_limit, 0);
+    if (bytes_received < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             return WAIT;
-        log_ctx(LL_WARN, s->fd, s->key, "Client socket read failed");
+        log_ctx(LL_WARN, session->client_fd, session->key, "Client socket read failed");
         return DONE;
     }
-    if (n == 0) {
-        if (headers && !s->input_len)
+    if (bytes_received == 0) {
+        if (reading_headers && !session->input_length)
             return DONE;
-        return error_reply(s, 400, "Connection closed in the middle of a request");
+        return error_reply(session, 400, "Connection closed in the middle of a request");
     }
-    s->deadline = net_now_ms() + CLIENT_TMO_MS;
-    if (!headers) {
-        if (fwrite(s->buf, 1, (size_t) n, s->task->body) != (size_t) n)
-            return error_reply(s, 500, "Cannot buffer the request body");
-        s->body_left -= (size_t) n;
-        return s->body_left ? PROGRESS : submit_fetch(worker, s, false);
+    session->deadline = net_now_ms() + CLIENT_TMO_MS;
+    if (!reading_headers) {
+        if (fwrite(session->buffer, 1, (size_t) bytes_received, session->task->body) != (size_t) bytes_received)
+            return error_reply(session, 500, "Cannot buffer the request body");
+        session->body_remaining -= (size_t) bytes_received;
+        return session->body_remaining ? PROGRESS : submit_fetch(worker, session, false);
     }
 
-    size_t old = s->input_len;
-    s->input_len += (size_t) n;
-    ssize_t end = http_find_head_end(s->buf, s->input_len, old);
-    if (end >= 0)
-        return parse_headers(worker, s, (size_t) end);
-    if (s->input_len == HTTP_MAX_HEAD)
-        return error_reply(s, 400, "Request headers are too large (limit is 16 KB)");
+    size_t previous_length = session->input_length;
+    session->input_length += (size_t) bytes_received;
+    ssize_t header_end = http_find_head_end(session->buffer, session->input_length, previous_length);
+    if (header_end >= 0)
+        return parse_headers(worker, session, (size_t) header_end);
+    if (session->input_length == HTTP_MAX_HEAD)
+        return error_reply(session, 400, "Request headers are too large (limit is 16 KB)");
     return PROGRESS;
 }
 
-static enum step write_response(struct session *s) {
-    ssize_t n = send(s->fd, s->out, s->out_len, MSG_NOSIGNAL);
-    if (n < 0) {
+static enum step write_response(struct session *session) {
+    ssize_t bytes_sent = send(session->client_fd, session->output, session->output_length, MSG_NOSIGNAL);
+    if (bytes_sent < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             return WAIT;
-        log_ctx(LL_WARN, s->fd, s->key, "Client disconnected while sending the response");
+        log_ctx(LL_WARN, session->client_fd, session->key, "Client disconnected while sending the response");
         return DONE;
     }
-    if (!n)
+    if (!bytes_sent)
         return WAIT;
-    if (s->state == SEND_HEADERS)
-        s->headers_started = true;
-    s->out += n;
-    s->out_len -= (size_t) n;
-    s->deadline = net_now_ms() + CLIENT_TMO_MS;
-    if (s->out_len)
+    if (session->state == SEND_HEADERS)
+        session->headers_started = true;
+    session->output += bytes_sent;
+    session->output_length -= (size_t) bytes_sent;
+    session->deadline = net_now_ms() + CLIENT_TMO_MS;
+    if (session->output_length)
         return PROGRESS;
-    if (s->state == SEND_ERROR)
+    if (session->state == SEND_ERROR)
         return DONE;
-    if (s->state == SEND_CONTINUE) {
-        s->state = READ_BODY;
+    if (session->state == SEND_CONTINUE) {
+        session->state = READ_BODY;
     } else {
-        s->state = SEND_BODY;
-        s->deadline = -1;
+        session->state = SEND_BODY;
+        session->deadline = -1;
     }
     return PROGRESS;
 }
 
-static enum step session_step(struct worker *worker, struct session *s, short revents, int64_t now) {
+static enum step session_step(struct worker *worker, struct session *session, short socket_events, int64_t now) {
     struct cache *cache = worker->pool->cache;
-    if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        log_ctx(LL_WARN, s->fd, s->key, "Client socket disconnected");
+    if (socket_events & (POLLERR | POLLHUP | POLLNVAL)) {
+        log_ctx(LL_WARN, session->client_fd, session->key, "Client socket disconnected");
         return DONE;
     }
-    if (s->deadline >= 0 && now >= s->deadline) {
-        if (s->state == READ_BODY || (s->state == READ_HEADERS && s->input_len))
-            return error_reply(s, 408, "Request timeout");
-        if (s->out_len)
-            log_ctx(LL_WARN, s->fd, s->key, "Timed out sending the response");
+    if (session->deadline >= 0 && now >= session->deadline) {
+        if (session->state == READ_BODY || (session->state == READ_HEADERS && session->input_length))
+            return error_reply(session, 408, "Request timeout");
+        if (session->output_length)
+            log_ctx(LL_WARN, session->client_fd, session->key, "Timed out sending the response");
         return DONE;
     }
-    if (s->state == READ_HEADERS || s->state == READ_BODY)
-        return (revents & POLLIN) ? read_request(worker, s) : WAIT;
-    if (s->out_len && !(revents & POLLOUT))
+    if (session->state == READ_HEADERS || session->state == READ_BODY)
+        return (socket_events & POLLIN) ? read_request(worker, session) : WAIT;
+    if (session->output_length && !(socket_events & POLLOUT))
         return WAIT;
-    if (s->out_len && (s->state != SEND_HEADERS || s->headers_started))
-        return write_response(s);
-    if (s->state == WAIT_HEADERS || s->state == SEND_HEADERS) {
+    if (session->output_length && (session->state != SEND_HEADERS || session->headers_started))
+        return write_response(session);
+    if (session->state == WAIT_HEADERS || session->state == SEND_HEADERS) {
         int status = 500;
-        const char *msg = "Cannot read the upstream response";
-        int rc = entry_head(cache, s->entry, &s->out, &s->out_len, &status, &msg);
-        if (rc == RD_WAIT)
+        const char *message = "Cannot read the upstream response";
+        int read_result = entry_head(cache, session->entry, &session->output, &session->output_length, &status, &message);
+        if (read_result == RD_WAIT)
             return WAIT;
-        if (rc == RD_FAILED)
-            return error_reply(s, status, msg);
-        if (rc == RD_ABORT)
+        if (read_result == RD_FAILED)
+            return error_reply(session, status, message);
+        if (read_result == RD_ABORT)
             return DONE;
-        s->state = SEND_HEADERS;
-        if (revents & POLLOUT)
-            return write_response(s);
+        session->state = SEND_HEADERS;
+        if (socket_events & POLLOUT)
+            return write_response(session);
     } else {
-        int rc = entry_read(cache, s->entry, &s->reader, s->buf, HTTP_MAX_HEAD, &s->out_len);
-        if (rc == RD_WAIT)
+        int read_result = entry_read(cache, session->entry, &session->reader, session->buffer,
+                                     HTTP_MAX_HEAD, &session->output_length);
+        if (read_result == RD_WAIT)
             return WAIT;
-        if (rc == RD_FAILED)
-            log_ctx(LL_ERROR, s->fd, s->key, "Response interrupted after sending headers");
-        if (rc != RD_DATA)
+        if (read_result == RD_FAILED)
+            log_ctx(LL_ERROR, session->client_fd, session->key, "Response interrupted after sending headers");
+        if (read_result != RD_DATA)
             return DONE;
-        s->out = s->buf;
+        session->output = session->buffer;
     }
-    s->deadline = now + CLIENT_TMO_MS;
+    session->deadline = now + CLIENT_TMO_MS;
     return PROGRESS;
 }
 
@@ -335,81 +340,81 @@ static int poll_timeout(int64_t deadline, int64_t now) {
     return deadline - now > INT_MAX ? INT_MAX : (int) (deadline - now);
 }
 
-static void *worker_main(void *arg) {
-    struct worker *worker = arg;
+static void *worker_main(void *argument) {
+    struct worker *worker = argument;
     struct session *active = NULL;
-    struct pollfd *fds = NULL;
-    size_t count = 0, cap = 0;
+    struct pollfd *poll_descriptors = NULL;
+    size_t active_count = 0, poll_capacity = 0;
 
-    while (!take_pending(worker, &active, &count)) {
-        if (count + 2 > cap) {
-            size_t new_cap = (count + 2) * 2;
-            struct pollfd *new_fds = realloc(fds, new_cap * sizeof *fds);
-            if (!new_fds) {
+    while (!take_pending(worker, &active, &active_count)) {
+        if (active_count + 2 > poll_capacity) {
+            size_t new_poll_capacity = (active_count + 2) * 2;
+            struct pollfd *new_poll_descriptors = realloc(poll_descriptors, new_poll_capacity * sizeof *poll_descriptors);
+            if (!new_poll_descriptors) {
                 log_msg(LL_ERROR, "Cannot allocate the client poll array");
                 while (active) {
-                    struct session *s = active;
-                    active = s->next;
-                    http_send_error(s->fd, 500, "Out of memory", 0);
-                    session_free(worker->pool, s);
+                    struct session *session = active;
+                    active = session->next;
+                    http_send_error(session->client_fd, 500, "Out of memory", 0);
+                    session_free(worker->pool, session);
                 }
-                count = 0;
-                if (!cap) {
+                active_count = 0;
+                if (!poll_capacity) {
                     net_wake_all();
                     break;
                 }
             } else {
-                fds = new_fds;
-                cap = new_cap;
+                poll_descriptors = new_poll_descriptors;
+                poll_capacity = new_poll_capacity;
             }
         }
 
-        fds[0] = (struct pollfd){net_shutdown_fd(), POLLIN, 0};
-        fds[1] = (struct pollfd){worker->wake_fd, POLLIN, 0};
-        size_t i = 2;
+        poll_descriptors[0] = (struct pollfd){net_shutdown_fd(), POLLIN, 0};
+        poll_descriptors[1] = (struct pollfd){worker->wake_fd, POLLIN, 0};
+        size_t poll_index = 2;
         int64_t deadline = -1;
-        for (struct session *s = active; s; s = s->next) {
-            short events = s->out_len ? POLLOUT : 0;
-            if (s->state == READ_HEADERS || s->state == READ_BODY)
+        for (struct session *session = active; session; session = session->next) {
+            short events = session->output_length ? POLLOUT : 0;
+            if (session->state == READ_HEADERS || session->state == READ_BODY)
                 events = POLLIN;
-            fds[i++] = (struct pollfd){s->fd, events, 0};
-            if (s->deadline >= 0 && (deadline < 0 || s->deadline < deadline))
-                deadline = s->deadline;
+            poll_descriptors[poll_index++] = (struct pollfd){session->client_fd, events, 0};
+            if (session->deadline >= 0 && (deadline < 0 || session->deadline < deadline))
+                deadline = session->deadline;
         }
 
-        int r = poll(fds, i, poll_timeout(deadline, net_now_ms()));
-        if (r < 0) {
+        int ready_count = poll(poll_descriptors, poll_index, poll_timeout(deadline, net_now_ms()));
+        if (ready_count < 0) {
             if (errno == EINTR)
                 continue;
             log_msg(LL_ERROR, "Client poll failed");
             net_wake_all();
             break;
         }
-        if (fds[0].revents)
+        if (poll_descriptors[0].revents)
             break;
-        if (fds[1].revents) {
-            uint64_t pending;
-            ssize_t n = read(worker->wake_fd, &pending, sizeof pending);
-            if (n < 0 && errno != EINTR && errno != EAGAIN) {
+        if (poll_descriptors[1].revents) {
+            uint64_t notifications;
+            ssize_t notification_bytes = read(worker->wake_fd, &notifications, sizeof notifications);
+            if (notification_bytes < 0 && errno != EINTR && errno != EAGAIN) {
                 log_msg(LL_ERROR, "Cannot read client eventfd");
                 net_wake_all();
                 break;
             }
         }
 
-        i = 2;
+        poll_index = 2;
         bool progress = false;
         int64_t now = net_now_ms();
-        for (struct session **p = &active; *p;) {
-            struct session *s = *p;
-            enum step result = session_step(worker, s, fds[i++].revents, now);
+        for (struct session **session_link = &active; *session_link;) {
+            struct session *session = *session_link;
+            enum step result = session_step(worker, session, poll_descriptors[poll_index++].revents, now);
             if (result == DONE) {
-                *p = s->next;
-                session_free(worker->pool, s);
-                count--;
+                *session_link = session->next;
+                session_free(worker->pool, session);
+                active_count--;
             } else {
                 progress |= result == PROGRESS;
-                p = &s->next;
+                session_link = &session->next;
             }
         }
         if (progress)
@@ -417,11 +422,11 @@ static void *worker_main(void *arg) {
     }
 
     while (active) {
-        struct session *s = active;
-        active = s->next;
-        session_free(worker->pool, s);
+        struct session *session = active;
+        active = session->next;
+        session_free(worker->pool, session);
     }
-    free(fds);
+    free(poll_descriptors);
     return NULL;
 }
 
@@ -444,14 +449,14 @@ struct session_pool *session_pool_create(int threads, size_t backlog, struct cac
         worker->pool = pool;
         worker->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (worker->wake_fd < 0) {
-            char errbuf[64];
-            log_msg(LL_ERROR, "Client eventfd: %s", log_errstr(errno, errbuf, sizeof errbuf));
+            char error_buffer[64];
+            log_msg(LL_ERROR, "Client eventfd: %s", log_errstr(errno, error_buffer, sizeof error_buffer));
             goto fail;
         }
-        int err = pthread_create(&worker->thread, NULL, worker_main, worker);
-        if (err) {
-            char errbuf[64];
-            log_msg(LL_ERROR, "Client pthread_create: %s", log_errstr(err, errbuf, sizeof errbuf));
+        int thread_error = pthread_create(&worker->thread, NULL, worker_main, worker);
+        if (thread_error) {
+            char error_buffer[64];
+            log_msg(LL_ERROR, "Client pthread_create: %s", log_errstr(thread_error, error_buffer, sizeof error_buffer));
             close(worker->wake_fd);
             goto fail;
         }
@@ -464,26 +469,26 @@ fail:
     return NULL;
 }
 
-int session_pool_submit(struct session_pool *pool, int fd) {
+int session_pool_submit(struct session_pool *pool, int client_fd) {
     pthread_mutex_lock(&pool->lock);
     if (pool->pending_count == pool->backlog) {
         pthread_mutex_unlock(&pool->lock);
         return 503;
     }
-    struct session *s = calloc(1, sizeof *s);
-    if (!s) {
+    struct session *session = calloc(1, sizeof *session);
+    if (!session) {
         pthread_mutex_unlock(&pool->lock);
         return 500;
     }
     struct worker *worker = &pool->workers[pool->next_worker];
     pool->next_worker = (pool->next_worker + 1) % pool->started;
-    s->fd = fd;
-    s->deadline = net_now_ms() + CLIENT_TMO_MS;
+    session->client_fd = client_fd;
+    session->deadline = net_now_ms() + CLIENT_TMO_MS;
     if (worker->pending_tail)
-        worker->pending_tail->next = s;
+        worker->pending_tail->next = session;
     else
-        worker->pending = s;
-    worker->pending_tail = s;
+        worker->pending = session;
+    worker->pending_tail = session;
     worker->pending_count++;
     pool->pending_count++;
     net_notify(worker->wake_fd);
@@ -502,9 +507,9 @@ void session_pool_destroy(struct session_pool *pool) {
         pthread_join(worker->thread, NULL);
         close(worker->wake_fd);
         while (worker->pending) {
-            struct session *s = worker->pending;
-            worker->pending = s->next;
-            session_free(pool, s);
+            struct session *session = worker->pending;
+            worker->pending = session->next;
+            session_free(pool, session);
         }
     }
     pthread_mutex_destroy(&pool->lock);

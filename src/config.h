@@ -14,6 +14,6 @@ struct config {
     log_level_t level;
 };
 
-int config_parse(int argc, char **argv, struct config *c);
+int config_parse(int argc, char **argv, struct config *settings);
 
 #endif

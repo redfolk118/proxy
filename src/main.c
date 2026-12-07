@@ -18,116 +18,117 @@
 #include "session.h"
 #include "tpool.h"
 
-static atomic_int g_sig;
+static atomic_int shutdown_signal;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal notification requires lock-free atomics");
 
-static void on_signal(int sig) {
-    atomic_store_explicit(&g_sig, sig, memory_order_relaxed);
+static void on_signal(int signal_number) {
+    atomic_store_explicit(&shutdown_signal, signal_number, memory_order_relaxed);
     net_wake_all();
 }
 
 static int open_spare(void) { return open("/dev/null", O_RDONLY | O_CLOEXEC); }
 
-static void accept_loop(int lfd, struct session_pool *clients) {
-    int spare = open_spare();
+static void accept_loop(int listen_fd, struct session_pool *clients) {
+    int spare_fd = open_spare();
 
     for (;;) {
-        int cfd, w = net_wait(lfd, POLLIN, -1);
+        int client_fd, wait_result = net_wait(listen_fd, POLLIN, -1);
 
-        if (w == NET_SHUTDOWN)
+        if (wait_result == NET_SHUTDOWN)
             break;
-        if (w != NET_OK) {
+        if (wait_result != NET_OK) {
             log_msg(LL_ERROR, "poll on listening socket failed");
             break;
         }
-        cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (cfd < 0) {
-            char eb[64];
+        client_fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (client_fd < 0) {
+            char error_buffer[64];
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
                 continue;
-            if ((errno == EMFILE || errno == ENFILE) && spare >= 0) {
-                int tmp;
+            if ((errno == EMFILE || errno == ENFILE) && spare_fd >= 0) {
+                int rejected_client_fd;
                 log_msg(LL_ERROR, "accept: out of file descriptors, rejecting client");
-                close(spare);
-                tmp = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                if (tmp >= 0) {
-                    http_send_error(tmp, 503, "Too many open connections", 0);
-                    close(tmp);
+                close(spare_fd);
+                rejected_client_fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (rejected_client_fd >= 0) {
+                    http_send_error(rejected_client_fd, 503, "Too many open connections", 0);
+                    close(rejected_client_fd);
                 }
-                spare = open_spare();
+                spare_fd = open_spare();
                 continue;
             }
-            log_msg(LL_ERROR, "accept: %s", log_errstr(errno, eb, sizeof eb));
+            log_msg(LL_ERROR, "accept: %s", log_errstr(errno, error_buffer, sizeof error_buffer));
             break;
         }
-        int status = session_pool_submit(clients, cfd);
+        int status = session_pool_submit(clients, client_fd);
         if (!status) {
-            log_ctx(LL_DEBUG, cfd, NULL, "accepted");
+            log_ctx(LL_DEBUG, client_fd, NULL, "accepted");
         } else {
-            const char *msg = status == 503 ? "Proxy is overloaded, try again later" : "Out of memory";
-            log_ctx(status == 503 ? LL_WARN : LL_ERROR, cfd, NULL, "%d %s", status, msg);
-            http_send_error(cfd, status, msg, 0);
-            close(cfd);
+            const char *message = status == 503 ? "Proxy is overloaded, try again later" : "Out of memory";
+            log_ctx(status == 503 ? LL_WARN : LL_ERROR, client_fd, NULL, "%d %s", status, message);
+            http_send_error(client_fd, status, message, 0);
+            close(client_fd);
         }
     }
-    if (spare >= 0)
-        close(spare);
+    if (spare_fd >= 0)
+        close(spare_fd);
 }
 
 int main(int argc, char **argv) {
-    struct config cfg;
-    struct sigaction sa;
+    struct config settings;
+    struct sigaction signal_action;
     struct cache *cache = NULL;
     struct tpool *servers = NULL;
     struct session_pool *clients = NULL;
-    int lfd = -1, rc;
+    int listen_fd = -1, parse_result;
 
-    rc = config_parse(argc, argv, &cfg);
-    if (rc != 0)
-        return rc > 0 ? 0 : 2;
-    log_set_level(cfg.level);
+    parse_result = config_parse(argc, argv, &settings);
+    if (parse_result != 0)
+        return parse_result > 0 ? 0 : 2;
+    log_set_level(settings.level);
 
     if (net_init() < 0) {
         log_msg(LL_ERROR, "cannot create wake-up eventfd");
         return 1;
     }
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    memset(&signal_action, 0, sizeof signal_action);
+    signal_action.sa_handler = on_signal;
+    sigemptyset(&signal_action.sa_mask);
+    sigaction(SIGINT, &signal_action, NULL);
+    sigaction(SIGTERM, &signal_action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    cache = cache_create(cfg.cache_init, cfg.cache_max, cfg.cache_ttl);
+    cache = cache_create(settings.cache_init, settings.cache_max, settings.cache_ttl);
     if (!cache) {
         log_msg(LL_ERROR, "cannot create cache");
         goto fail;
     }
-    servers = tpool_create("server", cfg.server_threads, (size_t) cfg.backlog, fetch_run, fetch_drop);
+    servers = tpool_create("server", settings.server_threads, (size_t) settings.backlog, fetch_run, fetch_drop);
     clients = servers
-                  ? session_pool_create(cfg.client_threads, (size_t) cfg.backlog, cache, servers)
+                  ? session_pool_create(settings.client_threads, (size_t) settings.backlog, cache, servers)
                   : NULL;
     if (!servers || !clients) {
         log_msg(LL_ERROR, "cannot create thread pools");
         goto fail;
     }
-    if (net_listen(cfg.port, &lfd) < 0) {
-        char eb[64];
-        log_msg(LL_ERROR, "cannot listen on port %d: %s", cfg.port, log_errstr(errno, eb, sizeof eb));
+    if (net_listen(settings.port, &listen_fd) < 0) {
+        char error_buffer[64];
+        log_msg(LL_ERROR, "cannot listen on port %d: %s", settings.port,
+                log_errstr(errno, error_buffer, sizeof error_buffer));
         goto fail;
     }
     log_msg(LL_NOTICE,
             "Proxy listening on port %d (client threads %d, server threads %d, queue %d, cache %zu..%zu bytes, ttl %ds)",
-            cfg.port, cfg.client_threads, cfg.server_threads, cfg.backlog, cfg.cache_init, cfg.cache_max,
-            cfg.cache_ttl);
+            settings.port, settings.client_threads, settings.server_threads, settings.backlog,
+            settings.cache_init, settings.cache_max, settings.cache_ttl);
 
-    accept_loop(lfd, clients);
+    accept_loop(listen_fd, clients);
 
-    int stop_signal = atomic_load_explicit(&g_sig, memory_order_relaxed);
+    int stop_signal = atomic_load_explicit(&shutdown_signal, memory_order_relaxed);
     if (stop_signal)
         log_msg(LL_NOTICE, "Received shutdown signal (%d)", stop_signal);
-    close(lfd);
-    lfd = -1;
+    close(listen_fd);
+    listen_fd = -1;
     log_msg(LL_NOTICE, "Stopped accepting new connections");
     net_wake_all();
     cache_shutdown(cache);
@@ -153,8 +154,8 @@ fail:
     }
     if (cache)
         cache_destroy(cache);
-    if (lfd >= 0)
-        close(lfd);
+    if (listen_fd >= 0)
+        close(listen_fd);
     net_close();
     return 1;
 }

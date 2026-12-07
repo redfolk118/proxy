@@ -6,23 +6,23 @@
 #define UP_HEAD_MAX 65536
 
 struct up_head {
-    char *buf;
-    size_t len;
-    size_t head_len;
-    struct http_msg msg;
-    bool has_cl;
-    uint64_t cl;
+    char *buffer;
+    size_t buffer_length;
+    size_t header_length;
+    struct http_msg message;
+    bool has_content_length;
+    uint64_t content_length;
     bool no_body;
 };
 
-int up_connect(const char *host, const char *port, int *fd, const char **errmsg);
+int up_connect(const char *host, const char *port, int *fd, const char **error_message);
 
-int up_send(int fd, const void *buf, size_t n, const char **errmsg);
+int up_send(int fd, const void *buffer, size_t length, const char **error_message);
 
-int up_read_head(int fd, struct up_head *h, const char **errmsg);
+int up_read_head(int fd, struct up_head *response, const char **error_message);
 
-void up_head_free(struct up_head *h);
+void up_head_free(struct up_head *response);
 
-int up_map_net(int rc, const char **errmsg);
+int up_map_net(int network_result, const char **error_message);
 
 #endif

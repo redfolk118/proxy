@@ -5,17 +5,17 @@
 
 struct fetch_task {
     struct cache *cache;
-    struct entry *e;
-    char *host, *port, *req;
-    size_t req_len;
+    struct entry *entry;
+    char *host, *port, *request;
+    size_t request_length;
     FILE *body;
     bool head_only;
 };
 
-void fetch_task_free(struct fetch_task *t);
+void fetch_task_free(struct fetch_task *task);
 
-void fetch_run(void *arg);
+void fetch_run(void *argument);
 
-void fetch_drop(void *arg);
+void fetch_drop(void *argument);
 
 #endif
