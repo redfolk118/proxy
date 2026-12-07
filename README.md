@@ -119,13 +119,3 @@ flowchart TD
     Free --> Signal["Обновить счётчики и разбудить ожидающих"]
 ```
 
-## Зависимости
-
-```mermaid
-flowchart LR
-    Proxy["HTTP-прокси на GNU C11"] --> Threads["POSIX Threads<br/>pthread_create, pthread_join, мьютексы и условные переменные"]
-    Proxy --> Network["Сокеты и DNS<br/>socket, connect, recv, send, getaddrinfo"]
-    Proxy --> Linux["Linux API<br/>accept4 и eventfd"]
-    Proxy --> Library["libc и C11<br/>getopt_long, tmpfile, clock_gettime, stdatomic.h"]
-    Proxy --> Parser["Собственный HTTP-парсер<br/>Сторонних библиотек нет"]
-```
